@@ -1,0 +1,143 @@
+/**
+ * NocoBase MCP Server - Edición para Contenedores (Easypanel)
+ * * Este servidor permite a un LLM interactuar con NocoBase.
+ */
+
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+} from "@modelcontextprotocol/sdk/types.js";
+import fetch from "node-fetch";
+
+// Configuración vía Variables de Entorno (Fáciles de configurar en Easypanel)
+const NOCOBASE_URL = process.env.NOCOBASE_URL;
+const NOCOBASE_API_KEY = process.env.NOCOBASE_API_KEY;
+
+if (!NOCOBASE_URL || !NOCOBASE_API_KEY) {
+  console.error("ERROR: NOCOBASE_URL y NOCOBASE_API_KEY son obligatorias.");
+  process.exit(1);
+}
+
+class NocoBaseClient {
+  constructor(baseUrl, apiKey) {
+    this.baseUrl = baseUrl.endsWith('/') ? baseUrl.slice(0, -1) : baseUrl;
+    this.apiKey = apiKey;
+  }
+
+  async request(endpoint, options = {}) {
+    const url = `${this.baseUrl}/api/${endpoint}`;
+    const headers = {
+      'Authorization': `Bearer ${this.apiKey}`,
+      'Content-Type': 'application/json',
+      ...options.headers,
+    };
+
+    const response = await fetch(url, { ...options, headers });
+    if (!response.ok) {
+      const errorText = await response.text();
+      throw new Error(`NocoBase API Error (${response.status}): ${errorText}`);
+    }
+    return response.json();
+  }
+
+  async listCollections() {
+    return this.request('collections:list');
+  }
+
+  async getCollectionDetail(collectionName) {
+    return this.request(`collections:get?name=${collectionName}`);
+  }
+
+  async listRecords(collectionName, params = {}) {
+    const query = new URLSearchParams(params).toString();
+    return this.request(`${collectionName}:list?${query}`);
+  }
+
+  async createRecord(collectionName, data) {
+    return this.request(`${collectionName}:create`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+}
+
+const client = new NocoBaseClient(NOCOBASE_URL, NOCOBASE_API_KEY);
+
+const server = new Server(
+  {
+    name: "nocobase-mcp-server",
+    version: "1.1.0",
+  },
+  {
+    capabilities: {
+      tools: {},
+    },
+  }
+);
+
+server.setRequestHandler(ListToolsRequestSchema, async () => {
+  return {
+    tools: [
+      {
+        name: "list_collections",
+        description: "Lista todas las colecciones de NocoBase.",
+        inputSchema: { type: "object", properties: {} },
+      },
+      {
+        name: "get_collection_fields",
+        description: "Obtiene los campos de una tabla.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            collectionName: { type: "string" },
+          },
+          required: ["collectionName"],
+        },
+      },
+      {
+        name: "query_records",
+        description: "Consulta registros de una tabla.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            collectionName: { type: "string" },
+            pageSize: { type: "number" },
+          },
+          required: ["collectionName"],
+        },
+      },
+    ],
+  };
+});
+
+server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  const { name, arguments: args } = request.params;
+  try {
+    switch (name) {
+      case "list_collections":
+        const collections = await client.listCollections();
+        return { content: [{ type: "text", text: JSON.stringify(collections.data) }] };
+      case "get_collection_fields":
+        const fields = await client.getCollectionDetail(args.collectionName);
+        return { content: [{ type: "text", text: JSON.stringify(fields.data) }] };
+      case "query_records":
+        const records = await client.listRecords(args.collectionName, { pageSize: args.pageSize || 10 });
+        return { content: [{ type: "text", text: JSON.stringify(records.data) }] };
+      default:
+        throw new Error("Tool not found");
+    }
+  } catch (error) {
+    return { isError: true, content: [{ type: "text", text: error.message }] };
+  }
+});
+
+async function main() {
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  // Nota: En contenedores, console.error se redirige a los logs del contenedor.
+  console.error("NocoBase MCP Server activo.");
+}
+
+main().catch(console.error);
